@@ -47,9 +47,12 @@ if HERE not in sys.path:
 # 中英双语：界面自己管界面上的字，后端管"要显示在界面上的消息"（见 i18n.py）。
 # 只依赖标准库，所以可以模块级导入 —— 不必像 voice/keys 那样延迟导入。
 import i18n  # noqa: E402  （必须在 sys.path 之后就位）
+import profiles  # noqa: E402  （预设目录：只依赖标准库 + i18n）
+import routing  # noqa: E402  （前台窗口路由：只依赖标准库）
 
 APP_NAME = "VibeMote"
-APP_VERSION = "1.1.0"          # 报 bug 时请带上这个版本号（界面「设置 → 界面」能看到）
+APP_VERSION = "1.2.0a"        # 报 bug 时请带上这个版本号（界面「设置 → 界面」能看到）
+                             # a = 多工具路由 fork（基于上游 1.1.0）
 WEB = os.path.join(HERE, "web")
 CONFIG = os.path.join(HERE, "config.json")
 REQUIREMENTS = os.path.join(HERE, "requirements.txt")
@@ -94,6 +97,9 @@ DEFAULT_CONFIG = {
     "voice": {"mode": "hold", "key": "RALT", "mods": []},
     "audio": {"gain": 4.0, "agc": True, "relay": True},
     "keys": RECOMMENDED,
+    # 多工具路由：前台是哪个工具，就用哪套按键映射 + 语音键目标（见 routing.py）。
+    # 顶层的 keys / voice 是"回落"那套 —— 没匹配到工具时用它，行为和上游一致。
+    "routes": {"enabled": True, "profiles": None},   # profiles=None → profiles.default_routes()
 }
 TYPES = ("key", "hold", "combo", "holdcombo", "mouse", "holdmouse", "text")
 
@@ -235,7 +241,8 @@ BUS = Bus()
 # ============================================================ 配置
 def _merge_defaults(cfg):
     out = dict(DEFAULT_CONFIG)
-    out.update(cfg or {})
+    cfg = cfg or {}
+    out.update(cfg)
     prof = dict(DEFAULT_CONFIG["profile"])
     prof.update(cfg.get("profile") or {})
     out["profile"] = prof
@@ -247,6 +254,16 @@ def _merge_defaults(cfg):
     out["audio"] = audio
     keys_map = cfg.get("keys")
     out["keys"] = dict(keys_map) if isinstance(keys_map, dict) else dict(RECOMMENDED)
+    # 路由表：老配置里没有这一段 → 给一套默认规则（现成的工具模板）。
+    # ⚠ 必须深拷贝：Router 解析 profile 时会往里填名字，不能把 DEFAULT_CONFIG 改了。
+    routes_in = cfg.get("routes")
+    if isinstance(routes_in, dict) and routes_in.get("profiles") is not None:
+        out["routes"] = routing.sanitize_routes(routes_in)
+    else:
+        enabled = bool(routes_in.get("enabled", True)) if isinstance(routes_in, dict) else True
+        out["routes"] = {"enabled": enabled,
+                         "profiles": routing.sanitize_routes(
+                             {"profiles": profiles.default_routes()})["profiles"]}
     return out
 
 
@@ -287,9 +304,9 @@ def save_config(cfg):
     clean["profile"] = {"app": str(p.get("app") or DEFAULT_CONFIG["profile"]["app"]),
                         "ime": str(p.get("ime") or DEFAULT_CONFIG["profile"]["ime"])}
     v = cfg.get("voice") or {}
-    clean["voice"] = {"mode": "tap" if v.get("mode") == "tap" else "hold",
-                      "key": str(v.get("key") or "RALT"),
-                      "mods": [str(x).upper() for x in (v.get("mods") or [])]}
+    # 语音目标现在不止"键 + 模式"：via（输入法 / 工具自带识别）、lead_ms / tail_ms / stop。
+    # 统一走 profiles.normalize_voice_spec()，认不出主键就退回出厂那套。
+    clean_voice = profiles.normalize_voice_spec(v) or dict(DEFAULT_CONFIG["voice"])
     a = cfg.get("audio") or {}
     clean["audio"] = {"gain": float(a.get("gain", 4.0)),
                       "agc": bool(a.get("agc", True)),
@@ -315,7 +332,17 @@ def save_config(cfg):
                        "text": str(m.get("text") or "")}
     clean["keys"] = keys_map
     if voice_alias:
-        clean["voice"] = voice_alias
+        # 按键页改的是"键 + 模式"；via 之类的高级项沿用原来那份
+        merged = dict(v) if isinstance(v, dict) else {}
+        merged.update(voice_alias)
+        clean_voice = profiles.normalize_voice_spec(merged) or clean_voice
+    clean["voice"] = clean_voice
+    # 路由表：配置里没有这一段（老版本 / 手拼的配置）就落一套默认规则，绝不能存成"空表"
+    routes_in = cfg.get("routes")
+    if not isinstance(routes_in, dict) or routes_in.get("profiles") is None:
+        routes_in = {"enabled": routes_in.get("enabled", True) if isinstance(routes_in, dict) else True,
+                     "profiles": profiles.default_routes()}
+    clean["routes"] = routing.sanitize_routes(routes_in)
     # ★ 原子写：读的人不会读到半个文件。两处细节别改回去：
     #   · 临时文件名带 pid —— i18n.save_to_config() 也写 config.json，
     #     原来两边共用 `config.json.tmp`，并发时会互相 replace 掉，
@@ -1669,13 +1696,24 @@ def set_autostart(on, on_line=None):
 
 # ============================================================ 角色管理
 class Roles:
-    """把语音和按键两个角色装在本进程的线程里，并提供启动/停止/重启。"""
+    """把语音和按键两个角色装在本进程的线程里，并提供启动/停止/重启。
+
+    另外持有**前台窗口路由器**（routing.Router）：语音键和按键都先问它"现在前台是哪个
+    工具"，再决定发什么。路由器在角色启动之前就配好，热更新走 apply_config()。
+    """
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.voice = None
         self.keytap = None
         self.lock = threading.Lock()
+        self.router = routing.Router(on_change=self._on_route_change)
+        self.router.configure(cfg, i18n.current())
+
+    def _on_route_change(self, prof, exe, title):
+        # 前台工具换了（在下一次按键 / 语音事件到来时才会发现）：只推一条轻量事件，
+        # 界面「路由」页上那个"当前工具"靠它即时刷新。不写日志 —— 光切个窗口就刷日志太吵。
+        BUS.push({"ev": "route", "route": self.router.snapshot()})
 
     def _on_event(self, kind, payload=None):
         if kind == "log":
@@ -1683,18 +1721,21 @@ class Roles:
         elif kind == "key":
             p = payload or {}
             kid, down = p.get("id"), bool(p.get("down"))
-            BUS.push({"ev": "key", "id": kid, "down": down})
+            pname = str(p.get("profile_name") or "")
+            BUS.push({"ev": "key", "id": kid, "down": down, "profile": p.get("profile") or ""})
             # 按键事件必须同时写一行日志：用户「按了半天没反应」时，
             # 只有日志能区分「根本没读到」和「读到了但没映射」。
             if down:
                 label = REMOTE_LABELS.get(kid, str(kid))
                 if kid == "voice":
-                    spec = self.cfg.get("voice") or {}
+                    spec = (p.get("spec") or self.cfg.get("voice") or {})
                     how = "按一下" if spec.get("mode") == "tap" else "按住"
-                    BUS.log(f"[按键] 语音 → {how} {spec.get('key')}")
+                    spec_txt = "+".join(list(spec.get("mods") or []) + [str(spec.get("key") or "")])
+                    via = ("自带识别" if spec.get("via") == "native" else "输入法")
+                    BUS.log(f"[按键] 语音 → [{pname or '默认'}] {via}：{how} {spec_txt}")
                 else:
-                    m = (self.cfg.get("keys") or {}).get(kid)
-                    BUS.log(f"[按键] {label} → "
+                    m = p.get("mapping") or (self.cfg.get("keys") or {}).get(kid)
+                    BUS.log(f"[按键] {label} → [{pname or '默认'}] "
                             + (describe_mapping(m) if m else "（未映射）"))
         elif kind == "status":
             BUS.push({"ev": "state", "state": state_snapshot(self.cfg, self)})
@@ -1716,23 +1757,36 @@ class Roles:
         # 千问「允许注入」开关：语音键能不能出字的前提，必须在角色起来**之前**弄好，
         # 否则会出现"刚启动那几秒按了没反应"。它由 _ensure_qwen_flag() 负责（见那里的注释）。
         self._ensure_qwen_flag()
+        # 路由表先配好再起角色：角色线程一起来就可能问"前台是谁"
+        self.router.configure(self.cfg, i18n.current())
         with self.lock:
             if self.voice is None:
                 import voice as voice_mod
                 self.voice = voice_mod.VoiceRole(
                     self._on_event, addr=self.cfg.get("remote_addr"),
                     audio=self.cfg.get("audio"), voice_spec=self.cfg.get("voice"),
-                    relay=bool((self.cfg.get("audio") or {}).get("relay", True)))
+                    relay=bool((self.cfg.get("audio") or {}).get("relay", True)),
+                    router=self.router)
                 self.voice.start()
             if self.keytap is None and importlib.util.find_spec("frida") is not None:
                 import keys as keys_mod
                 self.keytap = keys_mod.KeyTap(self._on_event)
                 self.keytap.set_mapping(self.cfg.get("keys") or {})
+                self.keytap.set_router(self.router)
                 if self.voice is not None:
                     # 遥控器一发报文就叫醒语音角色去重连：它只在按键后醒一小会，
                     # 而这正是唯一能连上的窗口（退避最多 45 秒，靠等会全错过）。
                     self.keytap.on_activity = self.voice.poke
                 self.keytap.start()
+        n_on = sum(1 for p in self.router.resolved if p["enabled"])
+        if self.router.enabled and n_on:
+            BUS.log(i18n.L(f"多工具路由：已启用，{n_on} 条规则 —— 前台是哪个工具就用哪套映射和语音键",
+                           f"Multi-tool routing: on, {n_on} rule(s) — the foreground tool "
+                           f"decides which key map and voice target are used"))
+        else:
+            BUS.log(i18n.L("多工具路由：未启用 —— 所有窗口都用「按键映射」「语音」两页里的那套",
+                           "Multi-tool routing: off — every window uses the key map and voice "
+                           "target from the “Key mapping” and “Voice” pages"))
         BUS.log(i18n.L("客户端已启动", "Client started"))
         BUS.push({"ev": "state", "state": state_snapshot(self.cfg, self)})
         return True, i18n.L("已启动", "Started")
@@ -1810,9 +1864,11 @@ class Roles:
         self.cfg = cfg
         addr = str(cfg.get("remote_addr") or "").strip()
         changed = False
+        # 路由表先热更新（规则变了，按键 / 语音下一次事件就按新表解析）
+        self.router.configure(cfg, i18n.current())
         with self.lock:
             if self.keytap:
-                self.keytap.set_mapping(cfg.get("keys") or {})
+                self.keytap.set_mapping(cfg.get("keys") or {})   # 内部会按新路由表重发清位名单
             if self.voice:
                 self.voice.set_voice_spec(cfg.get("voice") or {})
                 changed = self.voice.set_addr(addr)
@@ -1868,6 +1924,10 @@ def state_snapshot(cfg, roles=None):
             "blocked_count": len(getattr(k, "blocked_usages", []) or []),
         },
         "deps": d,
+        # 前台窗口路由：现在前台是谁、解析到哪个工具。界面「路由」页用它显示"当前工具"。
+        "route": (roles.router.snapshot(probe=True) if roles and getattr(roles, "router", None)
+                  else {"enabled": False, "count": 0, "exe": "", "title": "", "pid": 0,
+                        "profile": "", "profile_name": "", "voice_kind": "ime", "voice": {}}),
         "autostart": autostart_state(),
         "qwen_flag": qwen_flag_state(),
         # 界面要靠这个决定"要不要摆那个按钮"：没装千问的机器上摆一个点了没反应的
@@ -2204,6 +2264,122 @@ def do_check(on_line):
     return 0
 
 
+# ============================================================ 多工具路由 / 默认麦克风
+def routing_report():
+    """路由表现状 + 此刻的前台窗口解析结果，一行一条。"""
+    out = []
+    r = ROLES.router if ROLES else None
+    if not r or not r.enabled or not r.resolved:
+        out.append(i18n.L("多工具路由：未启用 —— 所有窗口都用同一套映射 / 语音键",
+                          "Multi-tool routing: off — every window uses the same key map / "
+                          "voice target"))
+        return out
+    n_on = sum(1 for p in r.resolved if p["enabled"])
+    out.append(i18n.L(f"多工具路由：已启用（{n_on}/{len(r.resolved)} 条规则）",
+                      f"Multi-tool routing: on ({n_on}/{len(r.resolved)} rules)"))
+    for p in r.resolved:
+        if not p["enabled"]:
+            continue
+        spec = p.get("voice_spec") or {}
+        vtxt = ("+".join(list(spec.get("mods") or []) + [str(spec.get("key") or "")])
+                + ("（自带识别）" if spec.get("via") == "native" else "（输入法）"))
+        out.append(i18n.L(f"  · {p['name']}：前台是 {', '.join(p['process']) or p['id']} 时 → "
+                          f"{len(p['keys'])} 个按键映射，语音键 {vtxt}",
+                          f"  · {p['name']}: when the foreground is "
+                          f"{', '.join(p['process']) or p['id']} → {len(p['keys'])} key mappings, "
+                          f"voice key {vtxt}"))
+    exe, title, _pid, _h = routing.foreground()
+    prof = r.current()
+    kind = "自带识别" if prof.get("voice_kind") == "native" else "输入法"
+    out.append(i18n.L(f"此刻前台：{exe or '（没有前台窗口）'} → 按「{prof.get('name')}」处理"
+                      f"（语音键走{kind}）",
+                      f"Foreground now: {exe or '(no foreground window)'} → handled as "
+                      f"“{prof.get('name')}” (voice via "
+                      f"{'built-in recognition' if kind == '自带识别' else 'an IME'})"))
+    return out
+
+
+def mic_report():
+    """系统默认录音设备 / 各录音端点 / 虚拟声卡端点，一行一条（体检和「路由」页共用）。"""
+    import audiodev
+    import voice as voice_mod
+    out = []
+
+    def nm(ep):
+        return audiodev.endpoint_name(ep) or ep or i18n.L("（无）", "(none)")
+
+    for role, zh, en in ((audiodev.ROLE_CONSOLE, "默认设备", "Default Device"),
+                         (audiodev.ROLE_COMMUNICATIONS, "默认通信设备", "Default Communications "
+                                                                    "Device")):
+        out.append(i18n.L(f"系统默认录音设备（{zh}）：{nm(audiodev.default_endpoint(audiodev.FLOW_CAPTURE, role))}",
+                          f"Default capture endpoint ({en}): "
+                          f"{nm(audiodev.default_endpoint(audiodev.FLOW_CAPTURE, role))}"))
+    devs = audiodev.capture_devices()
+    out.append(i18n.L("在用的录音端点（" + str(len(devs)) + " 个）："
+                      + ("、".join(f"「{d['name']}」" for d in devs) or "无"),
+                      "Active capture endpoints (" + str(len(devs)) + "): "
+                      + ("; ".join(f"“{d['name']}”" for d in devs) or "none")))
+    ep = voice_mod.cable_endpoint()
+    out.append((i18n.L(f"虚拟声卡的录音端点：{nm(ep)} ✓（说话时会临时把它设成默认设备）",
+                       f"The virtual cable's capture endpoint: {nm(ep)} ✓ (made the default "
+                       f"while you speak)")
+                  if ep else
+                  i18n.L("虚拟声卡的录音端点：没找到 ✗ —— 「自带识别」那一路会录到真实麦克风；"
+                         "先装好 VB-CABLE",
+                         "The virtual cable's capture endpoint: not found ✗ — the "
+                         "“built-in recognition” path would record the real microphone; "
+                         "install VB-CABLE first")))
+    return out
+
+
+def mic_switch_selftest():
+    """切默认录音设备 → 读回 → 还原 → 读回。
+
+    验证的是 IPolicyConfig 这条没有文档的路在**这台机器**上走不走得通（走不通的话
+    「自带识别」录到的会是真实麦克风）。优先拿虚拟声卡当目标；没有声卡就拿另一个在用的
+    录音端点。全程不到一秒，结束时装回原样。
+    """
+    import audiodev
+    import voice as voice_mod
+
+    def nm(ep):
+        return audiodev.endpoint_name(ep) or ep
+
+    cur = audiodev.default_endpoint()
+    if not cur:
+        return [i18n.L("麦克风切换自检：本机没有默认录音设备，没法测",
+                       "Microphone-switch self-test: there is no default capture device, "
+                       "so there is nothing to test")]
+    target = voice_mod.cable_endpoint()
+    if not target or target == cur:
+        others = [d["id"] for d in audiodev.capture_devices() if d["id"] != cur]
+        target = others[0] if others else ""
+    if not target:
+        return [i18n.L("麦克风切换自检：本机只有一个在用的录音端点，测不了切换"
+                       "（装好 VB-CABLE 后再测）",
+                       "Microphone-switch self-test: only one active capture endpoint, so "
+                       "switching cannot be tested (try again after installing VB-CABLE)")]
+    out = []
+    switched = False
+    try:
+        ok, err = audiodev.set_default(target)
+        switched = ok
+        out.append(i18n.L(f"麦克风切换自检：默认录音设备 →「{nm(target)}」"
+                          + ("成功 ✓（读回一致）" if ok else f"失败 ✗：{err}"),
+                          f"Microphone-switch self-test: default capture → "
+                          f"“{nm(target)}” " + ("succeeded ✓ (read back OK)" if ok
+                                                else f"FAILED ✗: {err}")))
+    finally:
+        if switched:
+            ok2, err2 = audiodev.set_default(cur)
+            out.append(i18n.L("麦克风切换自检：已还原为「" + nm(cur) + "」"
+                              + (" ✓" if ok2 else f" ✗：{err2} —— 请到系统设置里手动改回"),
+                              f"Microphone-switch self-test: restored to “{nm(cur)}” "
+                              + ("✓" if ok2 else f" ✗: {err2} — set it back by hand in "
+                                                  f"System Settings")))
+    return out
+
+
 def do_scan(on_line, on_data=None):
     try:
         import asyncio
@@ -2416,7 +2592,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"remote_addr": cfg["remote_addr"],
                                "profile": cfg["profile"],
                                "voice": cfg["voice"], "audio": cfg["audio"],
-                               "keys": cfg["keys"]})
+                               "keys": cfg["keys"], "routes": cfg["routes"]})
+        if path == "/api/foreground":
+            # 现在前台是谁、会按哪个工具处理（界面「路由」页实时显示；也是排查第一步）
+            r = ROLES.router if ROLES else None
+            return self._json({
+                "exe": routing.foreground()[0], "title": routing.foreground()[1],
+                "route": (r.snapshot(probe=True) if r else
+                          {"enabled": False, "exe": "", "title": "", "profile": "",
+                           "profile_name": "", "voice_kind": "ime", "voice": {}})})
         if path == "/api/profiles":
             import profiles
             return self._json(profiles.catalog())
@@ -2540,6 +2724,8 @@ class Handler(BaseHTTPRequestHandler):
                 merged["audio"] = body["audio"]
             if "remote_addr" in body:
                 merged["remote_addr"] = body["remote_addr"]
+            if "routes" in body and isinstance(body["routes"], dict):
+                merged["routes"] = body["routes"]
             clean = save_config(merged)
             if ROLES:
                 ROLES.apply_config(_merge_defaults(clean))
@@ -2648,12 +2834,33 @@ class Handler(BaseHTTPRequestHandler):
         if act == "check":
             lines = []
             do_check(lines.append)
+            lines += routing_report()
+            lines += mic_report()
             for ln in lines:
                 BUS.log(ln)
             return self._json({"ok": True, "msg": i18n.L(
                 f"体检完成（{len(lines)} 项）",
                 f"Environment check finished ({len(lines)} checks)"),
                                "data": lines})
+        if act == "mic-info":
+            # 「路由」页上的"看一眼默认麦克风"：只读，不改任何设置
+            lines = mic_report()
+            for ln in lines:
+                BUS.log(ln)
+            return self._json({"ok": True, "msg": i18n.L("默认麦克风状态已写进日志",
+                                                          "Default microphone status written to the log"),
+                               "data": lines})
+        if act == "mic-test":
+            try:
+                lines = mic_switch_selftest()
+            except Exception as e:
+                lines = [i18n.L(f"麦克风切换自检：出错 {type(e).__name__}: {e}",
+                                f"Microphone-switch self-test: error {type(e).__name__}: {e}")]
+            for ln in lines:
+                BUS.log(ln)
+            bad = any("✗" in ln for ln in lines)
+            return self._json({"ok": not bad,
+                               "msg": i18n.L("；".join(lines), "; ".join(lines)), "data": lines})
         if act == "scan":
             items = []
             do_scan(BUS.log, items.extend)
@@ -2724,6 +2931,8 @@ class Handler(BaseHTTPRequestHandler):
             # 界面切语言时调这里：写进 config.json（只动 lang 一项），然后**立刻推一份新状态** ——
             # 界面靠这条 SSE 拿到"后端换语言后"的那批文案（依赖说明、预设备注、清单项…）。
             lang = i18n.save_to_config((body or {}).get("lang"))
+            if ROLES and getattr(ROLES, "router", None):
+                ROLES.router.configure(load_config(), i18n.current())   # 规则名字跟着换语言
             BUS.log(i18n.L("语言已切换：", "Language switched: ")
                     + ("English" if lang == "en" else "中文"))
             BUS.push({"ev": "state", "state": state_snapshot(load_config(), ROLES)})
@@ -2852,15 +3061,33 @@ class Handler(BaseHTTPRequestHandler):
         if act == "test-voice":
             try:
                 import voice as voice_mod
-                role = getattr(ROLES, "voice", None)
-                spec = cfg["voice"]
+                spec = dict(cfg["voice"])
+                # 「路由」页可以指定测哪条规则（profile = 规则 id）；不指定就是回落那套
+                want = str((body or {}).get("profile") or "").strip()
+                if want:
+                    router = getattr(ROLES, "router", None) if ROLES else None
+                    hit = next((p for p in (router.resolved if router else [])
+                                if p["id"] == want), None)
+                    if hit is None:
+                        return self._json({"ok": False, "msg": i18n.L(
+                            f"没有 id 为 {want} 的规则（改完要点「保存路由」）",
+                            f"There is no rule named {want} (click “Save routing” first)")})
+                    spec = dict(hit.get("voice_spec") or {})
                 vk = voice_mod.VoiceKey(spec)
                 if not vk.ok:
                     return self._json({"ok": False, "msg": i18n.L(
-                        f"认不出目标键 {spec}", f"Unrecognized target key {spec}")})
+                        f"这条规则没有可发的语音键 {spec or '（空）'}",
+                        f"This rule has no voice key to send {spec or '(empty)'}")})
                 if vk.mode == "tap":
                     vk.tap()
                     msg = i18n.L(f"已按一下 {vk.label}", f"Tapped {vk.label}")
+                    if spec.get("via") == "native":
+                        # 「自带识别」的目标是开关式的：按一下它就一直录。隔一会儿再按一下，
+                        # 让它回到空闲状态 —— 否则用户点一次"测试"，工具就停在录音上了。
+                        time.sleep(1.6)
+                        vk.tap()
+                        msg = i18n.L(f"已按两下 {vk.label}（开始 → 结束）",
+                                     f"Tapped {vk.label} twice (start → stop)")
                 else:
                     vk.press()
                     time.sleep(0.4)
@@ -2990,7 +3217,8 @@ def _selftest():
     print(f"python: {sys.version.split()[0]}  ({sys.executable})")
     print(f"程序目录: {HERE}")
     print(f"sys.path: {sys.path}")
-    for mod in ("voice", "keys", "profiles", "uninstall", "elevate_setup", "i18n"):
+    for mod in ("voice", "keys", "profiles", "routing", "audiodev", "uninstall",
+                "elevate_setup", "i18n"):
         try:
             __import__(mod)
             print(f"  ✓ import {mod}")

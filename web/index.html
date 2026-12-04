@@ -342,6 +342,22 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 .srow .sub{font-size:11.6px;color:var(--muted-2)}
 /* 小号按钮：给「首次准备」清单和行内动作用 */
 .btn.sm{font-size:12px;padding:5px 11px;border-radius:8px}
+/* 多工具路由：每条规则一张小卡 —— 左边"启用"，中间名字 + 匹配 + 目标，右边行内动作 */
+.route-now{display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:var(--panel);font-size:13px;flex-wrap:wrap;margin-top:12px}
+.route-now code{font-family:ui-monospace,Consolas,monospace;font-size:12.2px;background:var(--gray-3);border:1px solid var(--line);border-radius:6px;padding:1px 6px;word-break:break-all}
+.route-item{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--elevated);margin-top:10px;flex-wrap:wrap}
+.route-item.off{opacity:.55}
+.route-item.now{border-color:var(--accent-8);box-shadow:0 0 0 3px rgba(76,141,255,.10)}
+.route-item .route-main{flex:1 1 380px;min-width:0;display:flex;flex-direction:column;gap:9px}
+.route-item .route-fields{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.route-item .route-fields label{display:block;font-size:11.4px;color:var(--muted);margin-bottom:4px}
+.route-item .route-fields select{min-width:130px;padding:6px 8px;font-size:12.4px}
+.route-item .route-fields input[type=text]{padding:6px 8px;font-size:12.4px}
+.route-item .route-fields .rf-name input{width:150px}
+.route-item .route-fields .rf-proc input{width:230px;font-family:ui-monospace,Consolas,monospace}
+.route-item .route-fields .rf-title input{width:200px}
+.route-item .route-acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto;padding-top:16px}
+.route-item .route-note{font-size:11.6px;color:var(--muted-2);line-height:1.5}
 /* 「首次准备」清单：标签要比普通 srow 宽（"虚拟声卡"这类名字放得下），右边挂按钮。
    margin-left:auto 把按钮推到行的最右，几行按钮就对齐成一条竖线。 */
 #setupRows .k{flex:0 0 176px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
@@ -520,6 +536,10 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       <button class="nav-item" data-page="keys" type="button">
         <svg viewBox="0 0 16 16"><rect x="1.4" y="4" width="13.2" height="8" rx="2"></rect><path d="M4.4 7.2h.01M6.9 7.2h.01M9.4 7.2h.01M11.9 7.2h.01M5.2 9.8h5.6"></path></svg>
         <span data-i18n="nav.keys">按键映射</span>
+      </button>
+      <button class="nav-item" data-page="routes" type="button">
+        <svg viewBox="0 0 16 16"><rect x="1.6" y="2.6" width="5.2" height="4.2" rx="1.2"></rect><rect x="9.2" y="9.2" width="5.2" height="4.2" rx="1.2"></rect><path d="M6.8 4.7h4.4a1.6 1.6 0 0 1 1.6 1.6v1.2M9.2 11.3H4.8a1.6 1.6 0 0 1-1.6-1.6V8.5"></path><path d="M6.6 6.5l-1.8 1.8 1.8 1.8M9.4 9.5l1.8-1.8-1.8-1.8"></path></svg>
+        <span data-i18n="nav.routes">多工具路由</span>
       </button>
       <button class="nav-item" data-page="voice" type="button">
         <svg viewBox="0 0 16 16"><rect x="6" y="1.6" width="4" height="7.6" rx="2"></rect><path d="M3.6 7.4a4.4 4.4 0 0 0 8.8 0M8 11.8v2.6M5.6 14.4h4.8"></path></svg>
@@ -709,6 +729,48 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
               <div class="mapping-hint" id="mapPanelHint"></div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- ==================== 多工具路由 ==================== -->
+      <section class="page" id="page-routes" hidden>
+        <div class="card">
+          <div class="card-title" data-i18n="routes.title">按前台工具自动切换</div>
+          <p class="note" data-i18n-html="routes.intro">
+            前台是哪个工具，就用那个工具的一套按键映射和语音键目标，不用再手动切预设。
+            每条规则对应一个工具：按它的<b>进程名</b>（可执行文件名，不区分大小写，可带
+            <code>*</code> 通配）识别，也可以按窗口标题匹配。没有命中任何规则的窗口，
+            用「按键映射」「语音」两页里的那一套。
+          </p>
+          <div class="route-now" id="routeNow">—</div>
+          <div style="margin-top:14px">
+            <label class="switch"><input type="checkbox" id="routesEnabled"><span data-i18n="routes.enable">启用多工具路由</span></label>
+          </div>
+          <div id="routeList"></div>
+          <div class="row" style="margin-top:14px">
+            <button class="btn primary" type="button" id="btnSaveRoutes" data-i18n="routes.save">保存路由</button>
+            <button class="btn" type="button" id="btnAddRoute" data-i18n="routes.add">添加空规则</button>
+            <button class="btn" type="button" id="btnAddCurrent" data-i18n="routes.addCurrent">把当前窗口加为工具</button>
+            <button class="btn" type="button" id="btnRestoreRoutes" data-i18n="routes.restore">恢复默认规则</button>
+          </div>
+          <div class="hint" data-i18n="routes.saveHint">保存后立即生效，不用重启。「把当前窗口加为工具」用的是此刻最前面那个窗口的进程名 —— 先点到那个工具，再回来点它。</div>
+          <div class="result" id="routesResult" hidden></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title" data-i18n="routes.micTitle">「自带识别」与系统默认麦克风</div>
+          <p class="note" data-i18n-html="routes.micNote">
+            语音目标写「自带识别」的规则（ZCode、WorkBuddy、系统听写）不需要输入法：桥接在你按住语音键时，
+            先把<b>系统默认麦克风</b>临时切到虚拟声卡 <code>CABLE Output</code>，再发工具自己的语音快捷键；
+            松开后把默认麦克风还原成原来的。平时微信 / 会议软件照旧用真实麦克风。
+            识别用的是那个工具自己的云端服务。
+          </p>
+          <div class="row">
+            <button class="btn" type="button" id="btnMicInfo" data-i18n="routes.micInfo">查看现在的默认麦克风</button>
+            <button class="btn" type="button" id="btnMicTest" data-i18n="routes.micTest">测试「切换 → 还原」</button>
+          </div>
+          <div class="hint" data-i18n="routes.micHint">「测试」会把默认录音设备切到虚拟声卡、读回核对、再切回来，全程不到一秒；需要先装好 VB-CABLE。</div>
+          <div class="result" id="micResult" hidden></div>
         </div>
       </section>
 
@@ -947,14 +1009,60 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'brand.sub': 'Google TV 遥控器 → 键鼠',
       'nav.status': '状态',
       'nav.keys': '按键映射',
+      'nav.routes': '多工具路由',
       'nav.voice': '语音',
       'nav.settings': '设置',
       'nav.log': '日志',
       'page.status': '状态',
       'page.keys': '按键映射',
+      'page.routes': '多工具路由',
       'page.voice': '语音',
       'page.settings': '设置',
       'page.log': '日志',
+      'routes.title': '按前台工具自动切换',
+      'routes.intro': '前台是哪个工具，就用那个工具的一套按键映射和语音键目标，不用再手动切预设。每条规则对应一个工具：按它的<b>进程名</b>（可执行文件名，不区分大小写，可带 <code>*</code> 通配）识别，也可以按窗口标题匹配。没有命中任何规则的窗口，用「按键映射」「语音」两页里的那一套。',
+      'routes.enable': '启用多工具路由',
+      'routes.nowPrefix': '此刻前台：',
+      'routes.nowNone': '（没有前台窗口）',
+      'routes.uses': '按「{0}」处理',
+      'routes.voiceVia': '语音键走{0}',
+      'routes.voiceViaNative': '自带识别',
+      'routes.voiceViaIme': '输入法',
+      'routes.ruleOf': '规则 {0}',
+      'routes.name': '名字',
+      'routes.process': '进程名（逗号分隔，可带 *）',
+      'routes.titlePat': '窗口标题包含（可留空）',
+      'routes.appPreset': '按键映射用',
+      'routes.appDefault': '跟「按键映射」页一样',
+      'routes.appNone': '不映射任何键',
+      'routes.voiceTarget': '语音键发给',
+      'routes.voiceNone': '不发任何键',
+      'routes.enableRule': '启用这条规则',
+      'routes.testKey': '测试发键',
+      'routes.testKeyTip': '先点到那个工具的窗口再测：会按两次它的语音快捷键（开始 → 结束，让它回到空闲）。「自带识别」的目标还要装好 VB-CABLE 才真的出字。注意这条测的是已保存的配置。',
+      'routes.delete': '删除',
+      'routes.save': '保存路由',
+      'routes.add': '添加空规则',
+      'routes.addCurrent': '把当前窗口加为工具',
+      'routes.restore': '恢复默认规则',
+      'routes.saveHint': '保存后立即生效，不用重启。「把当前窗口加为工具」用的是此刻最前面那个窗口的进程名 —— 先点到那个工具，再回来点它。',
+      'routes.saved': '路由已保存并生效',
+      'routes.noRules': '还没有规则。用下面的按钮添加一个工具。',
+      'routes.addedCurrent': '已添加「{0}」，选好目标后点「保存路由」',
+      'routes.noForeground': '没取到当前窗口的进程名，再试一次',
+      'routes.dup': '「{0}」已经有一条规则了',
+      'routes.restored': '已恢复默认规则，点「保存路由」生效',
+      'routes.noConfig': '还没读到配置，稍等一下再试',
+      'routes.statusOk': '已确认可用',
+      'routes.statusTry': '待真机确认',
+      'routes.statusNo': '已知不可用',
+      'routes.keyCount': '{0} 个按键映射',
+      'routes.micTitle': '「自带识别」与系统默认麦克风',
+      'routes.micNote': '语音目标写「自带识别」的规则（ZCode、WorkBuddy、系统听写）不需要输入法：桥接在你按住语音键时，先把<b>系统默认麦克风</b>临时切到虚拟声卡 <code>CABLE Output</code>，再发工具自己的语音快捷键；松开后把默认麦克风还原成原来的。平时微信 / 会议软件照旧用真实麦克风。识别用的是那个工具自己的云端服务。',
+      'routes.micInfo': '查看现在的默认麦克风',
+      'routes.micTest': '测试「切换 → 还原」',
+      'routes.micHint': '「测试」会把默认录音设备切到虚拟声卡、读回核对、再切回来，全程不到一秒；需要先装好 VB-CABLE。',
+      'routes.micDone': '结果已写进日志（见下方和「日志」页）',
       'lang.title': '界面语言',
       'listSep': '、',
       'conn.connecting': '连接中…',
@@ -1322,14 +1430,60 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'brand.sub': 'Google TV remote → keyboard & mouse',
       'nav.status': 'Status',
       'nav.keys': 'Key mapping',
+      'nav.routes': 'Multi-tool routing',
       'nav.voice': 'Voice',
       'nav.settings': 'Settings',
       'nav.log': 'Logs',
       'page.status': 'Status',
       'page.keys': 'Key mapping',
+      'page.routes': 'Multi-tool routing',
       'page.voice': 'Voice',
       'page.settings': 'Settings',
       'page.log': 'Logs',
+      'routes.title': 'Switch by the foreground tool',
+      'routes.intro': 'Whichever tool is in the foreground decides which key map and voice target are used — no more switching presets by hand. Each rule is one tool: it is recognised by its <b>process name</b> (executable name, case-insensitive, <code>*</code> wildcard allowed) or by its window title. Windows that match no rule use whatever is set on the “Key mapping” and “Voice” pages.',
+      'routes.enable': 'Enable multi-tool routing',
+      'routes.nowPrefix': 'Foreground now: ',
+      'routes.nowNone': '(no foreground window)',
+      'routes.uses': 'handled as “{0}”',
+      'routes.voiceVia': 'voice key uses {0}',
+      'routes.voiceViaNative': 'built-in recognition',
+      'routes.voiceViaIme': 'an IME',
+      'routes.ruleOf': 'Rule {0}',
+      'routes.name': 'Name',
+      'routes.process': 'Process name(s) (comma-separated, * allowed)',
+      'routes.titlePat': 'Window title contains (optional)',
+      'routes.appPreset': 'Key map from',
+      'routes.appDefault': 'Same as the “Key mapping” page',
+      'routes.appNone': 'Map no keys',
+      'routes.voiceTarget': 'Voice key goes to',
+      'routes.voiceNone': 'Send nothing',
+      'routes.enableRule': 'Enable this rule',
+      'routes.testKey': 'Test shortcut',
+      'routes.testKeyTip': 'Click into that tool’s window first: this presses its voice shortcut twice (start → stop, so it ends up idle). Targets using built-in recognition only produce text once VB-CABLE is installed. Note: the test uses the saved configuration.',
+      'routes.delete': 'Delete',
+      'routes.save': 'Save routing',
+      'routes.add': 'Add a blank rule',
+      'routes.addCurrent': 'Add the current window as a tool',
+      'routes.restore': 'Restore default rules',
+      'routes.saveHint': 'Takes effect immediately after saving; no restart needed. “Add the current window” uses the process name of whichever window is in front right now — click into that tool first, then come back and click it.',
+      'routes.saved': 'Routing saved and applied',
+      'routes.noRules': 'No rules yet. Add a tool with the buttons below.',
+      'routes.addedCurrent': 'Added “{0}” — pick its targets, then click “Save routing”',
+      'routes.noForeground': 'Could not read the foreground window’s process name; try again',
+      'routes.dup': 'There is already a rule for “{0}”',
+      'routes.restored': 'Default rules restored — click “Save routing” to apply',
+      'routes.noConfig': 'The config has not loaded yet; try again in a moment',
+      'routes.statusOk': 'Confirmed working',
+      'routes.statusTry': 'To be confirmed on real hardware',
+      'routes.statusNo': 'Known not to work',
+      'routes.keyCount': '{0} key mappings',
+      'routes.micTitle': '“Built-in recognition” and the default microphone',
+      'routes.micNote': 'Rules whose voice target is “built-in recognition” (ZCode, WorkBuddy, Windows voice typing) need no IME: while you hold the voice key, the bridge first switches the <b>system default microphone</b> to the virtual cable <code>CABLE Output</code>, then sends the tool’s own voice shortcut; when you release, it restores the previous default microphone. WeChat / meeting apps keep using the real microphone the rest of the time. Recognition is that tool’s own cloud service.',
+      'routes.micInfo': 'Show the default microphone now',
+      'routes.micTest': 'Test “switch → restore”',
+      'routes.micHint': 'The test switches the default capture device to the virtual cable, reads it back, then switches it back — under a second in total; VB-CABLE must be installed first.',
+      'routes.micDone': 'The result was written to the log (see below and the “Logs” page)',
       'lang.title': 'Interface language',
       'listSep': ', ',
       'conn.connecting': 'Connecting…',
@@ -1765,6 +1919,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     renderPadLabels();
     renderMappingPanel();
     renderVoiceTip();
+    renderRoutes();
+    renderRouteNow();
     renderThemeNow();
     renderDelItems();
     updateDelBtn();
@@ -1888,18 +2044,19 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
   };
   var RECOMMENDED_VOICE = { mode: 'hold', key: 'RALT', mods: [] };
 
-  // 输入法预设（tip 存 i18n key）
+  // 输入法预设（tip 存 i18n key）。via='native' = 这个目标录的是系统默认麦克风（见路由页说明）
   var VOICE_PRESETS = {
     qwen: { mode: 'hold', key: 'RALT', mods: [], tip: '' },
     sogou: { mode: 'hold', key: 'RCTRL', mods: [], tip: '' },
     wechat: { mode: 'hold', key: 'LWIN', mods: ['CTRL', 'LWIN'], tip: '' },
-    win: { mode: 'tap', key: 'H', mods: ['LWIN'], tip: '' },
+    win: { mode: 'tap', key: 'H', mods: ['LWIN'], via: 'native', tip: '' },
     doubao: { mode: 'hold', key: 'RALT', mods: [], tip: 'voice.tip.doubao' },
     custom: null
   };
+  var VOICE_EXTRA = ['via', 'lead_ms', 'tail_ms', 'stop'];
 
   var PAGE_TITLE_KEY = {
-    status: 'page.status', keys: 'page.keys', voice: 'page.voice',
+    status: 'page.status', keys: 'page.keys', routes: 'page.routes', voice: 'page.voice',
     settings: 'page.settings', log: 'page.log'
   };
   var currentPage = 'status';
@@ -2044,6 +2201,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     renderSetup(s);
     renderQwen(s);
     renderCable(s.cable);
+    renderRouteNow();
 
     if (running) setConn('on', 'conn.connected');
     else setConn('idle', 'conn.idle');
@@ -2632,26 +2790,39 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
         }
       });
     }
-    return {
+    var v = (r.voice && typeof r.voice === 'object') ? r.voice : {};
+    var voice = {
+      mode: v.mode || 'hold',
+      key: v.key || '',
+      mods: Array.isArray(v.mods) ? v.mods.slice() : []
+    };
+    // via / lead_ms / tail_ms / stop 是「自带识别」那一路的参数（路由页设置）。
+    // 这两页只改"键 + 模式"，其余原样带着走 —— 否则在这里点一次保存就把它们冲掉。
+    ['via', 'lead_ms', 'tail_ms', 'stop'].forEach(function (k) {
+      if (v[k] != null) voice[k] = v[k];
+    });
+    // routes（多工具路由）同理：原样带着，保存时一起 POST 回去；后端没有这一段就不带
+    var routes = (r.routes && typeof r.routes === 'object')
+      ? JSON.parse(JSON.stringify(r.routes)) : undefined;
+    var cfg = {
       remote_addr: r.remote_addr == null ? '' : String(r.remote_addr),
-      voice: {
-        mode: (r.voice && r.voice.mode) || 'hold',
-        key: (r.voice && r.voice.key) || '',
-        mods: (r.voice && Array.isArray(r.voice.mods)) ? r.voice.mods.slice() : []
-      },
+      voice: voice,
       audio: {
-        gain: (r.audio && typeof r.audio.gain === 'number') ? r.audio.gain : 4.0,
+        gain: (r.audio && r.audio.gain === 'number') ? r.audio.gain : 4.0,
         agc: !!(r.audio && r.audio.agc),
         relay: !!(r.audio && r.audio.relay)
       },
       keys: keys
     };
+    if (routes) cfg.routes = routes;
+    return cfg;
   }
 
   function renderConfigAll() {
     if (!config) return;
     renderPadLabels();
     if (selectedKey) renderMappingPanel();
+    renderRoutes();
     // 语音页
     if (document.activeElement !== $('#voiceMode')) $('#voiceMode').value = config.voice.mode || 'hold';
     if (document.activeElement !== $('#voiceKey')) $('#voiceKey').value = config.voice.key || '';
@@ -2801,6 +2972,13 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
         showCleanupDone(m.msg, m.failed, m.kills_client);
       } else if (m.ev === 'key') {
         onKeyEvent(m.id, !!m.down);
+      } else if (m.ev === 'route') {
+        // 前台工具换了（后端在下一次按键 / 语音事件时发现）：只更新"此刻前台"那一行
+        if (m.route) {
+          state = state || {};
+          state.route = m.route;
+          renderRouteNow();
+        }
       } else if (m.ev === 'state') {
         if (m.state) {
           state = m.state;
@@ -3082,6 +3260,269 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     if (!box.children.length) appendResultLine(box, t('toast.noContent'));
   }
 
+  /* ==================== 多工具路由 ==================== */
+  // 数据形状（和后端 routing.py 一致）：
+  //   config.routes = { enabled: bool, profiles: [ {id, name, enabled, process: [...], title: [...],
+  //                                                 app: <应用预设 id | 'default' | ''>, voice: <语音目标 id>} ] }
+  // 下面画的每张卡都直接引用 config.routes.profiles 里的那个对象：改输入框 = 改配置，保存时整份 POST 回去。
+  function ensureRoutes() {
+    if (!config) return null;
+    if (!config.routes || typeof config.routes !== 'object') config.routes = { enabled: true, profiles: [] };
+    if (!Array.isArray(config.routes.profiles)) config.routes.profiles = [];
+    return config.routes;
+  }
+
+  function findVoice(id) {
+    return (PROFILES && PROFILES.voices || []).filter(function (v) { return v.id === id; })[0] || null;
+  }
+
+  function findApp(id) {
+    return (PROFILES && PROFILES.apps || []).filter(function (a) { return a.id === id; })[0] || null;
+  }
+
+  function specLabel(spec) {
+    if (!spec || !spec.key) return '';
+    return (spec.mods || []).concat([spec.key]).join('+');
+  }
+
+  function splitList(s) {
+    return String(s || '').split(/[,，]/).map(function (x) { return x.trim(); }).filter(Boolean);
+  }
+
+  // 「此刻前台 → 按哪条规则处理」那一行 + 高亮对应的那张卡
+  function renderRouteNow() {
+    var box = $('#routeNow');
+    if (!box) return;
+    var r = (state && state.route) || null;
+    box.innerHTML = '';
+    box.appendChild(el('span', null, t('routes.nowPrefix')));
+    if (r && r.exe) {
+      box.appendChild(el('code', null, r.exe));
+      if (r.title) box.appendChild(el('span', 'sub', '「' + r.title + '」'));
+    } else {
+      box.appendChild(el('span', 'sub', t('routes.nowNone')));
+    }
+    if (r) {
+      if (r.enabled === false) {
+        box.appendChild(el('span', 'pill', t('routes.enable')));
+      } else if (r.profile) {
+        box.appendChild(el('span', null, t('routes.uses', r.profile_name || r.profile)));
+        var via = r.voice_kind === 'native' ? t('routes.voiceViaNative') : t('routes.voiceViaIme');
+        var how = (r.voice && r.voice.mode) === 'tap' ? t('voice.tap') : t('voice.hold');
+        if (r.voice && r.voice.key) {
+          box.appendChild(el('span', 'sub', t('routes.voiceVia', via) + '：' + how + ' ' + specLabel(r.voice)));
+        }
+      }
+    }
+    var pid = (r && r.profile) || '';
+    $$('#routeList .route-item').forEach(function (n) {
+      n.classList.toggle('now', !!pid && n.dataset.id === pid);
+    });
+  }
+
+  // 页面打开期间每 1.5 秒问一次后端"现在前台是谁"（state 轮询是 5 秒，太慢，看起来像卡了）
+  function loadForeground() {
+    return api('/api/foreground').then(function (r) {
+      if (!r || !r.route) return false;
+      state = state || {};
+      state.route = r.route;
+      renderRouteNow();
+      return true;
+    });
+  }
+
+  function routeField(cls, labelKey, control) {
+    var wrap = el('div', cls);
+    var lab = el('label', null, t(labelKey));
+    lab.appendChild(control);
+    wrap.appendChild(lab);
+    return wrap;
+  }
+
+  function routeText(value, cls, onInput) {
+    var inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = value;
+    inp.className = cls;
+    inp.addEventListener('input', function () { onInput(inp.value); });
+    return inp;
+  }
+
+  function opt(v, text, selected) {
+    var o = document.createElement('option');
+    o.value = v;
+    o.textContent = text;
+    if (selected) o.selected = true;
+    return o;
+  }
+
+  function routeNote(p) {
+    var parts = [];
+    var v = findVoice(p.voice);
+    if (v && v.spec && v.spec.key) {
+      parts.push(t('routes.voiceVia',
+        v.spec.via === 'native' ? t('routes.voiceViaNative') : t('routes.voiceViaIme')));
+      parts.push((v.spec.mode === 'tap' ? t('voice.tap') : t('voice.hold')) + ' ' + specLabel(v.spec));
+      if (v.status === 'no') parts.push(t('routes.statusNo'));
+      else if (v.status === 'try') parts.push(t('routes.statusTry'));
+      else if (v.status === 'ok') parts.push(t('routes.statusOk'));
+    }
+    var a = findApp(p.app);
+    if (a && a.keys) parts.push(t('routes.keyCount', Object.keys(a.keys).length));
+    return el('div', 'route-note', parts.join(' · '));
+  }
+
+  function buildRouteItem(p, i) {
+    var card = el('div', 'route-item' + (p.enabled === false ? ' off' : ''));
+    card.dataset.id = p.id || ('rule' + i);
+
+    var en = document.createElement('input');
+    en.type = 'checkbox';
+    en.title = t('routes.enableRule');
+    en.checked = p.enabled !== false;
+    en.addEventListener('change', function () {
+      p.enabled = en.checked;
+      card.classList.toggle('off', !en.checked);
+      loadForeground();
+    });
+    card.appendChild(en);
+
+    var main = el('div', 'route-main');
+    var fields = el('div', 'route-fields');
+
+    var nameInp = routeText(p.name || '', '', function (v) { p.name = v; });
+    // 名字留空时后端按应用预设补；界面上用占位符显示出来，免得看起来像漏填了
+    var presetName = function () { var a = findApp(p.app); return (a && a.name) || ''; };
+    nameInp.placeholder = presetName();
+    fields.appendChild(routeField('rf-name', 'routes.name', nameInp));
+    fields.appendChild(routeField('rf-proc', 'routes.process',
+      routeText((p.process || []).join(', '), '', function (v) { p.process = splitList(v); })));
+    fields.appendChild(routeField('rf-title', 'routes.titlePat',
+      routeText((p.title || []).join(', '), '', function (v) { p.title = splitList(v); })));
+
+    // 按键映射：'' = 不映射；default = 跟「按键映射」页一样；其它 = 某套应用预设
+    var sa = document.createElement('select');
+    sa.appendChild(opt('', t('routes.appNone'), !p.app));
+    sa.appendChild(opt('default', t('routes.appDefault'), p.app === 'default'));
+    (PROFILES ? PROFILES.apps : []).forEach(function (a) {
+      sa.appendChild(opt(a.id, a.name, p.app === a.id));
+    });
+    if (p.app && p.app !== 'default' && !findApp(p.app)) sa.appendChild(opt(p.app, p.app, true));
+    sa.addEventListener('change', function () {
+      p.app = sa.value;
+      var note = card.querySelector('.route-note');
+      if (note) note.replaceWith(routeNote(p));
+      // 占位符跟着预设换（名字本身还是留空，后端解析时会按预设补上）
+      nameInp.placeholder = presetName();
+    });
+    fields.appendChild(routeField('rf-app', 'routes.appPreset', sa));
+
+    // 语音键目标
+    var sv = document.createElement('select');
+    sv.appendChild(opt('', t('routes.voiceNone'), !p.voice));
+    (PROFILES && PROFILES.voices ? PROFILES.voices : []).forEach(function (v) {
+      var mark = v.status === 'no' ? ' ✗' : (v.status === 'try' ? ' ?' : '');
+      sv.appendChild(opt(v.id, v.name + mark, p.voice === v.id));
+    });
+    if (p.voice && !findVoice(p.voice)) sv.appendChild(opt(p.voice, p.voice, true));
+    sv.addEventListener('change', function () {
+      p.voice = sv.value;
+      var note = card.querySelector('.route-note');
+      if (note) note.replaceWith(routeNote(p));
+      loadForeground();
+    });
+    fields.appendChild(routeField('rf-voice', 'routes.voiceTarget', sv));
+
+    main.appendChild(fields);
+    main.appendChild(routeNote(p));
+    card.appendChild(main);
+
+    var acts = el('div', 'route-acts');
+    var bTest = el('button', 'btn sm', t('routes.testKey'));
+    bTest.type = 'button';
+    bTest.title = t('routes.testKeyTip');
+    bTest.addEventListener('click', function () {
+      doAction({ action: 'test-voice', profile: p.id }).then(function (r) {
+        renderGenericResult($('#routesResult'), r);
+      });
+    });
+    var bDel = el('button', 'btn sm danger', t('routes.delete'));
+    bDel.type = 'button';
+    bDel.addEventListener('click', function () {
+      var rs = ensureRoutes();
+      var idx = rs.profiles.indexOf(p);
+      if (idx >= 0) rs.profiles.splice(idx, 1);
+      renderRoutes();
+    });
+    acts.appendChild(bTest);
+    acts.appendChild(bDel);
+    card.appendChild(acts);
+    return card;
+  }
+
+  function renderRoutes() {
+    var list = $('#routeList'), en = $('#routesEnabled');
+    if (!list || !en || !config) return;
+    var rs = ensureRoutes();
+    en.checked = !!rs.enabled;
+    en.onchange = function () { rs.enabled = en.checked; };
+    list.innerHTML = '';
+    if (!rs.profiles.length) {
+      list.appendChild(el('p', 'hint', t('routes.noRules')));
+      renderRouteNow();
+      return;
+    }
+    rs.profiles.forEach(function (p, i) { list.appendChild(buildRouteItem(p, i)); });
+    renderRouteNow();
+  }
+
+  function addBlankRoute() {
+    var rs = ensureRoutes();
+    if (!rs) { toast(t('routes.noConfig'), true); return null; }
+    var p = { id: 'rule' + Date.now(), name: '', enabled: true, process: [], title: [], app: '', voice: '' };
+    rs.profiles.push(p);
+    renderRoutes();
+    return p;
+  }
+
+  function addCurrentRoute() {
+    var rs = ensureRoutes();
+    if (!rs) { toast(t('routes.noConfig'), true); return; }
+    api('/api/foreground').then(function (r) {
+      var exe = (r && r.exe) || '';
+      if (!exe) { toast(t('routes.noForeground'), true); return; }
+      var low = exe.toLowerCase();
+      var dup = rs.profiles.filter(function (p) {
+        return (p.process || []).some(function (x) { return x.toLowerCase() === low; });
+      })[0];
+      if (dup) { toast(t('routes.dup', dup.name || exe), true); return; }
+      var base = exe.replace(/\.[^.]+$/, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'tool';
+      var p = { id: 'tool_' + base + '_' + Date.now(), name: '', enabled: true,
+                process: [exe], title: [], app: '', voice: '' };
+      rs.profiles.push(p);
+      renderRoutes();
+      toast(t('routes.addedCurrent', exe));
+    });
+  }
+
+  function restoreDefaultRoutes() {
+    var rs = ensureRoutes();
+    if (!rs) { toast(t('routes.noConfig'), true); return; }
+    var apply = function (templates) {
+      rs.enabled = true;
+      rs.profiles = JSON.parse(JSON.stringify(templates || []));
+      renderRoutes();
+      toast(t('routes.restored'));
+    };
+    if (PROFILES && Array.isArray(PROFILES.routes) && PROFILES.routes.length) {
+      apply(PROFILES.routes);
+      return;
+    }
+    loadProfiles().then(function () {
+      apply(PROFILES && PROFILES.routes);
+    });
+  }
+
   /* ==================== 页面切换 ==================== */
   function renderPageTitle() {
     $('#pageTitle').textContent = t(PAGE_TITLE_KEY[currentPage] || currentPage);
@@ -3092,6 +3533,10 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     $$('.page').forEach(function (p) { p.hidden = (p.id !== 'page-' + name); });
     $$('#nav .nav-item').forEach(function (b) { b.classList.toggle('active', b.dataset.page === name); });
     renderPageTitle();
+    // 地址栏记住当前页（#/routes）：刷新不跳回「状态」，也能直接把某一页的链接发给别人
+    try { if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name); } catch (e) { /* ignore */ }
+    // 一切到「路由」页就立刻看一眼前台是谁（不等 1.5 秒的轮询）
+    if (name === 'routes') loadForeground();
   }
 
   /* ==================== 事件绑定 ==================== */
@@ -3106,6 +3551,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
         return false;
       }
       PROFILES = r;
+      if (config) renderRoutes();       // 路由页的下拉框要用这里的预设目录；配置先到的话现在补画
       var sa = $('#profApp'), si = $('#profIme');
       sa.innerHTML = ''; si.innerHTML = '';
       r.apps.forEach(function (a) {
@@ -3447,11 +3893,26 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     });
     $('#btnSaveVoice').addEventListener('click', function () {
       if (!config) return;
-      config.voice = {
+      var prev = config.voice || {};
+      var next = {
         mode: $('#voiceMode').value,
         key: ($('#voiceKey').value || '').trim().toUpperCase(),
         mods: readMods($('#voiceMods'))
       };
+      // 这页只管"键 + 模式"。via 跟着所选预设走（选了没有 via 的预设就去掉），
+      // 选的是「自定义」或没选就沿用原来的；其它参数原样带上 ——
+      // 不然在这里点一次保存，就会把路由页设好的参数冲掉。
+      var picked = $('#voicePreset').value;          // '' = 没选；custom；或某个预设 id
+      var preset = VOICE_PRESETS[picked];
+      VOICE_EXTRA.forEach(function (k) {
+        if (k === 'via') {
+          if (preset && preset.via) next.via = preset.via;
+          else if ((!picked || picked === 'custom') && prev.via != null) next.via = prev.via;
+        } else if (prev[k] != null) {
+          next[k] = prev[k];
+        }
+      });
+      config.voice = next;
       saveConfig().then(function () { renderConfigAll(); });
     });
     $('#btnTestVoice').addEventListener('click', function () {
@@ -3459,6 +3920,33 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       box.hidden = false;
       box.innerHTML = '';
       doAction({ action: 'test-voice' }).then(function (r) { renderGenericResult(box, r); });
+    });
+
+    // 多工具路由页
+    $('#btnSaveRoutes').addEventListener('click', function () {
+      var rs = ensureRoutes();
+      if (!rs) { toast(t('routes.noConfig'), true); return; }
+      rs.enabled = !!$('#routesEnabled').checked;
+      config.routes = rs;
+      saveConfig().then(function (ok) { if (ok) toast(t('routes.saved')); });
+    });
+    $('#btnAddRoute').addEventListener('click', function () {
+      var p = addBlankRoute();
+      if (!p) return;
+      var card = $('#routeList .route-item[data-id="' + p.id + '"]');
+      var inp = card ? card.querySelector('input[type=text]') : null;
+      if (inp) inp.focus();
+    });
+    $('#btnAddCurrent').addEventListener('click', addCurrentRoute);
+    $('#btnRestoreRoutes').addEventListener('click', restoreDefaultRoutes);
+    $('#btnMicInfo').addEventListener('click', function () {
+      doAction({ action: 'mic-info' }).then(function (r) { renderGenericResult($('#micResult'), r); });
+    });
+    $('#btnMicTest').addEventListener('click', function () {
+      doAction({ action: 'mic-test' }).then(function (r) {
+        renderGenericResult($('#micResult'), r);
+        loadState();
+      });
     });
 
     // 设置页
@@ -3654,6 +4142,9 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     notifyLang(LANG);            // 同时告诉后端（它据此换自己发的消息）
     buildPad();
     bindUI();
+    // 直接带着 #/某页 打开（刷新后也停在原来那一页）
+    var h = String(location.hash || '').replace(/^#\/?/, '');
+    if (h && document.getElementById('page-' + h)) showPage(h);
     loadConfig().then(function () { loadState(); });
     loadProfiles();
     loadDelItems();
@@ -3668,6 +4159,9 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       if (!DEL_ITEMS.length) loadDelItems();
     }, 5000);
     setInterval(loadState, 5000);
+    setInterval(function () {
+      if (currentPage === 'routes' && !document.hidden) loadForeground();
+    }, 1500);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

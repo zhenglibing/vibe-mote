@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
 import math
 import threading
 import time
 
 import i18n
 import keys
+import routing
 
 ADDR_DEFAULT = ""
 
@@ -127,6 +129,12 @@ def _cable_naming_hint(en=False):
 
 
 UNSTICK_COOLDOWN = 600.0        # 自动解卡最短间隔（秒）：别把用户蓝牙反复关开
+
+# native 模式：上一次"结束键"发出后多久内不发新的"开始键"（毫秒）。
+# 工具收到结束时正在出最终文字（ZCode 这会儿是 finishing 状态），这会儿再按开始会被它
+# 直接忽略 —— 结果是这一段白说、而且我们的结束键反过来变成"开始"。松开后很快又按下的
+# 时候（很常见："打开文件……"松开、想一想、"改成异步"），把开始键往后挪这么多。
+NATIVE_RESTART_GAP_MS = 900
 
 
 async def unstick_bluetooth():
@@ -407,6 +415,8 @@ class Sink:
         self.lock = threading.Lock()
         self.buf = bytearray()
         self.max_bytes = int(SR_OUT * 0.2) * 4      # 200ms 立体声 int16
+        self.hold_ms = 200                          # max_bytes 对应的毫秒数（native 模式会调大）
+        self.defer_until = 0.0                      # 到这个时刻为止只攒不放（monotonic）
         self.stream = None
         self.thread = None
         self.run_flag = threading.Event()
@@ -435,13 +445,17 @@ class Sink:
         silent = b"\x00" * chunk
         fails = 0
         while self.run_flag.is_set():
-            with self.lock:
-                if len(self.buf) >= chunk:
-                    data = bytes(self.buf[:chunk])
-                    del self.buf[:chunk]
-                else:
-                    data = silent
-                    self.underruns += 1
+            if time.monotonic() < self.defer_until:
+                # native 模式：工具还没真正开始录音，这段时间只攒不放（见 defer()）
+                data = silent
+            else:
+                with self.lock:
+                    if len(self.buf) >= chunk:
+                        data = bytes(self.buf[:chunk])
+                        del self.buf[:chunk]
+                    else:
+                        data = silent
+                        self.underruns += 1
             try:
                 self.stream.write(data)
                 fails = 0
@@ -453,6 +467,29 @@ class Sink:
                     self.alive = False
                     return
                 time.sleep(0.02)
+
+    # ---------- native 模式：先攒后放 ----------
+    def defer(self, ms):
+        """接下来的 ms 毫秒内只攒不放。
+
+        为什么需要：复用工具自带识别时，工具从收到快捷键到**真正开始录音**有
+        0.5~1.5 秒（开麦克风 + 取票 + 握手）。不攒的话，开头一两个字会在它开录之前
+        就放完了。攒着的音频在松开语音键后由 _native_end() 等它放完再发结束键。
+        """
+        self.set_hold_capacity(ms + 600)
+        self.defer_until = max(self.defer_until, time.monotonic() + max(0, int(ms)) / 1000.0)
+
+    def set_hold_capacity(self, ms):
+        """缓冲上限。平时只要 200ms（见类注释）；native 模式要装下整个 lead 窗口。"""
+        ms = max(200, int(ms))
+        if ms != self.hold_ms:
+            self.hold_ms = ms
+            self.max_bytes = int(SR_OUT * ms / 1000.0) * 4
+
+    def pending_ms(self):
+        """还没放到声卡里的音频有多少毫秒。"""
+        with self.lock:
+            return len(self.buf) / (SR_OUT * 4 / 1000.0)
 
     def feed_adpcm(self, frame: bytes):
         if not self.alive:
@@ -483,6 +520,7 @@ class Sink:
     def reset(self):
         with self.lock:
             self.buf.clear()
+        self.defer_until = 0.0
         self.decoder.reset()
         self.dc.x1 = self.dc.y1 = 0.0
         self.hp.reset()
@@ -749,6 +787,34 @@ def cable_device_names():
     return [d["name"] for d in devs if "cable" in d["name"].lower()]
 
 
+# find_cable() 找到的是 PortAudio 的设备下标；切"系统默认录音设备"要的是 Windows 的端点 id
+# （{0.0.1.00000000}.{…}）。两者靠名字对应：PortAudio 在 WASAPI 上报的就是端点的友好名。
+_CABLE_EP = []
+
+
+def cable_endpoint():
+    """VB-CABLE 录音端点（CABLE Output）的 Windows 端点 id；没有虚拟声卡返回空串。"""
+    if _CABLE_EP:
+        return _CABLE_EP[0]
+    import audiodev
+    try:
+        _ci, co = find_cable()
+    except Exception:
+        return ""
+    if co is None:
+        return ""
+    name = str(_dev_name(co))
+    low = name.lower()
+    for needle in (("cable output",) if "cable output" in low else ()) + (name, "vb-audio"):
+        if not needle:
+            continue
+        ep = audiodev.find_endpoint(needle)
+        if ep:
+            _CABLE_EP.append(ep)
+            return ep
+    return ""
+
+
 # ============================================================ 语音键
 def spec_to_vk(spec):
     """{'mode','key','mods'} -> (mode, [修饰 VK], 主键 VK)；认不出返回 None。"""
@@ -765,6 +831,9 @@ class VoiceKey:
     hold（按住）：先按修饰键再按主键，松开时反序抬起 —— 输入法的
                   「按住说话」要的就是这个。
     tap（按一下）：给 Windows 语音输入（Win+H）那种开关式快捷键。
+
+    三个动作都返回 bool：False = SendInput 没把键发出去（最常见的原因是前台窗口
+    以管理员身份运行，普通权限的进程发不进去 —— 见 VoiceRole._send_failed）。
     """
 
     def __init__(self, spec):
@@ -781,29 +850,45 @@ class VoiceKey:
 
     def press(self):
         if not self.ok or self.down:
-            return
+            return True                 # 没东西要发 / 已经按着 —— 不算失败
         self.down = True
+        sent = True
         for m in self.mods:
-            keys.key_down(m)
-        keys.key_down(self.key)
+            sent = bool(keys.key_down(m)) and sent
+        return bool(keys.key_down(self.key)) and sent
 
     def release(self):
         if not self.ok or not self.down:
-            return
+            return True
         self.down = False
-        keys.key_up(self.key)
+        sent = bool(keys.key_up(self.key))
         for m in reversed(self.mods):
-            keys.key_up(m)
+            sent = bool(keys.key_up(m)) and sent
+        return sent
+
+    def force_release(self):
+        """不管记不记得按过，都补一次抬起（切换目标 / 会话被打断时用）。"""
+        if not self.ok:
+            return True
+        was, self.down = self.down, False
+        if was:
+            return self.release()
+        sent = bool(keys.key_up(self.key))
+        for m in reversed(self.mods):
+            sent = bool(keys.key_up(m)) and sent
+        return sent
 
     def tap(self):
         if not self.ok:
-            return
+            return True
+        sent = True
         for m in self.mods:
-            keys.key_down(m)
-        keys.key_down(self.key)
-        keys.key_up(self.key)
+            sent = bool(keys.key_down(m)) and sent
+        sent = bool(keys.key_down(self.key)) and sent
+        sent = bool(keys.key_up(self.key)) and sent
         for m in reversed(self.mods):
-            keys.key_up(m)
+            sent = bool(keys.key_up(m)) and sent
+        return sent
 
     def clear_stuck(self):
         """启动时补一次抬起：上次进程在「按住」期间被杀，键会一直处于按下态。"""
@@ -823,7 +908,7 @@ class VoiceRole(threading.Thread):
     """独立线程里跑一个 asyncio 事件循环，保持 ATVV 长连接。"""
 
     def __init__(self, on_event, addr=ADDR_DEFAULT, audio=None, voice_spec=None,
-                 relay=True):
+                 relay=True, router=None):
         super().__init__(daemon=True, name="VoiceRole")
         self.on_event = on_event
         self.addr = addr
@@ -832,7 +917,14 @@ class VoiceRole(threading.Thread):
         self.agc = bool(cfg.get("agc", True))
         self.want_relay = bool(relay)
         self.voice_spec = voice_spec or {"mode": "hold", "key": "RALT", "mods": []}
-        self.voice = VoiceKey(self.voice_spec)
+        # 前台窗口路由（routing.Router）：接上之后语音键发什么，取决于**说话时前台是哪个工具**
+        self.router = router
+        self._voices = {}                 # spec 的 JSON → VoiceKey（不同工具的快捷键各建一个）
+        self.voice = self._voice_for(self.voice_spec)
+        self._cur_spec = None             # 本段语音用的 spec
+        self._native = None               # 本段"工具自带识别"会话的状态（见 _native_begin）
+        self._native_end_task = None
+        self._cable_ep = None             # 虚拟声卡录音端点的 MMDevice id（切默认麦克风用）
         self.stop_flag = threading.Event()
         self._poke = threading.Event()      # 遥控器有按键活动 → 立刻重试连接
         self.sink = None
@@ -933,8 +1025,51 @@ class VoiceRole(threading.Thread):
         self._emit("log", msg)
 
     def set_voice_spec(self, spec):
+        """回落 profile（没匹配到工具时）的语音目标热更新。"""
         self.voice_spec = spec or self.voice_spec
-        self.voice = VoiceKey(self.voice_spec)
+        self.voice = self._voice_for(self.voice_spec)
+
+    def set_router(self, router):
+        """接入 / 换掉前台窗口路由。正在按着的语音键先抬起来，免得换目标后卡在按下态。"""
+        if self._active:
+            self._voice_for(self._cur_spec).force_release()
+        for vk in self._voices.values():
+            vk.force_release()
+        self.router = router
+        self._voices.clear()
+        self.voice = self._voice_for(self.voice_spec)
+
+    # ---------- 按前台工具解析语音目标 ----------
+    def _current_profile(self):
+        if self.router is None:
+            return None
+        try:
+            return self.router.current()
+        except Exception:
+            return None
+
+    def _current_spec(self):
+        prof = self._current_profile()
+        spec = (prof or {}).get("voice_spec")
+        return (dict(spec) if spec else dict(self.voice_spec)), prof
+
+    def _voice_for(self, spec):
+        """同一个 spec 复用同一个 VoiceKey（它记着"现在按没按着"，不能每次新建）。"""
+        key = json.dumps(spec or {}, sort_keys=True, ensure_ascii=False)
+        vk = self._voices.get(key)
+        if vk is None:
+            vk = VoiceKey(spec or {})
+            self._voices[key] = vk
+        return vk
+
+    def _send_failed(self, prof):
+        name = (prof or {}).get("name") or ""
+        self._log(i18n.L(
+            f"语音：✗ 快捷键没发进「{name}」—— 最常见的原因是它以管理员身份运行，"
+            f"而本程序是普通权限（Windows 不允许往更高的窗口发键）。",
+            f"Voice: ✗ the shortcut did not reach “{name}” — most often because that window "
+            f"runs as administrator while this program does not (Windows blocks keys sent to a "
+            f"higher-integrity window)."))
 
     # ---------- 线程主体 ----------
     def run(self):
@@ -955,6 +1090,11 @@ class VoiceRole(threading.Thread):
         self._loop = asyncio.get_running_loop()
         if self.voice.clear_stuck():
             self._log("语音键：清掉上次残留的按下状态")
+        # 路由里各工具的语音键也要各清一次（上次可能是在 ZCode 那条上被杀的）
+        for spec in (self.router.all_voice_specs() if self.router else []):
+            if spec and spec != self.voice_spec and VoiceKey(spec).clear_stuck():
+                self._log(f"语音键：清掉上次残留的按下状态（{VoiceKey(spec).label}）")
+        self._recover_default_mic()
 
         # ★ 音频出口交给「看护任务」，不在启动这一刻一锤定音。
         #   开机自启时，虚拟声卡 / Windows 音频服务往往比我们晚就绪；
@@ -970,6 +1110,11 @@ class VoiceRole(threading.Thread):
             for t in (self._watch, self._audio_task):
                 if t:
                     t.cancel()
+            if self._native_end_task and not self._native_end_task.done():
+                self._native_end_task.cancel()
+            # 停止时如果还处在"默认麦克风被切走"的状态，必须同步还原（这次没有下次了）
+            self._mic_restore(self._native, sync=True)
+            self._native = None
             if self.relay_obj:
                 self.relay_obj.stop()
                 self.relay_obj = None
@@ -977,6 +1122,8 @@ class VoiceRole(threading.Thread):
                 self.sink.stop()
                 self.sink = None
             self.voice.release()
+            for vk in self._voices.values():
+                vk.force_release()
 
     async def _audio_supervisor(self):
         """看护「音频出口 + 内置麦克风直通」：没有就建，坏了就重建。"""
@@ -1060,16 +1207,23 @@ class VoiceRole(threading.Thread):
         **同一句话的两份**（真实麦克风还会早到几百毫秒），识别率会
         明显变差 —— 这个「双份」曾被认为是"千问不认虚拟声卡"。
         所以：只有「按住键盘语音键、且遥控器没在说话」时才直通。
+
+        接了路由器之后，语音键是**按前台工具**变的，所以每个轮询周期
+        重新取一次；而且只对输入法那类目标（via=ime）生效 —— "工具自带识别"
+        那条路上，默认麦克风本来就被切到声卡了，再直通真实麦克风等于自己喂自己。
         """
-        vks = self.voice.mods + [self.voice.key] if self.voice.ok else []
         while not self.stop_flag.is_set():
-            if self.relay_obj and vks:
-                # `all` 而不是 `any`：组合键要**整组**按住才算"在按语音键"。
-                # 写成 any 的话，只要碰一下 Ctrl（很多组合键的修饰键）就开直通，
-                # 真实麦克风会被悄悄混进虚拟声卡里。
-                held = all(keys.key_is_down(v) for v in vks)
-                self.relay_obj.active_holder = bool(held) and not bool(
-                    getattr(self, "_active", False))
+            if self.relay_obj:
+                spec, _prof = self._current_spec()
+                vk = self._voice_for(spec)
+                vks = (vk.mods + [vk.key]) if (vk.ok and spec.get("via") != "native") else []
+                if vks:
+                    # `all` 而不是 `any`：组合键要**整组**按住才算"在按语音键"。
+                    # 写成 any 的话，只要碰一下 Ctrl（很多组合键的修饰键）就开直通，
+                    # 真实麦克风会被悄悄混进虚拟声卡里。
+                    held = all(keys.key_is_down(v) for v in vks)
+                    self.relay_obj.active_holder = bool(held) and not bool(
+                        getattr(self, "_active", False))
             await asyncio.sleep(0.05)
 
     # ---------- 连接 ----------
@@ -1348,11 +1502,7 @@ class VoiceRole(threading.Thread):
             except Exception as e:
                 self._log(f"语音：GET_CAPS 发送失败（不影响收流）: {e}")
 
-        how = "按一下" if self.voice.mode == "tap" else "按住"
-        if self.voice.ok:
-            self._log(f"语音：语音键目标 = {how} {self.voice.label}")
-        else:
-            self._log(f"语音：✗ 认不出语音键目标 {self.voice_spec} —— 语音键不会发任何键")
+        self._log_voice_targets()
         self._log("语音：就绪 —— 按住遥控器【语音键】说话，松开即停")
 
         disc = asyncio.Event()
@@ -1379,22 +1529,63 @@ class VoiceRole(threading.Thread):
             await self._close_current()
 
     # ---------- 语音键事件 ----------
+    def _log_voice_targets(self):
+        """连上后把"语音键在各工具里分别发什么"写进日志 —— 用户排查"为什么没出字"全靠它。"""
+        routing_on = bool(self.router and self.router.enabled and self.router.resolved)
+        if not routing_on:
+            how = "按一下" if self.voice.mode == "tap" else "按住"
+            if self.voice.ok:
+                self._log(f"语音：语音键目标 = {how} {self.voice.label}")
+            else:
+                self._log(f"语音：✗ 认不出语音键目标 {self.voice_spec} —— 语音键不会发任何键")
+            return
+        self._log(f"语音：语音键目标按**前台工具**自动切换（{len(self.router.resolved)} 条规则）：")
+        for p in self.router.resolved:
+            if not p["enabled"]:
+                continue
+            spec = p.get("voice_spec")
+            vk = self._voice_for(spec)
+            if not vk.ok:
+                self._log(f"  · {p['name']} —— ✗ 没有可用的语音目标，语音键不发任何键")
+                continue
+            via = "工具自带识别" if spec.get("via") == "native" else "输入法"
+            self._log(f"  · {p['name']} —— "
+                      f"{'按一下' if vk.mode == 'tap' else '按住'} {vk.label}（{via}）")
+        vk = self.voice
+        if vk.ok:
+            via = "工具自带识别" if self.voice_spec.get("via") == "native" else "输入法"
+            self._log(f"  · 其它窗口 —— "
+                      f"{'按一下' if vk.mode == 'tap' else '按住'} {vk.label}（{via}）")
+
     def _on_status(self, b: bytes):
         active = getattr(self, "_active", False)
         if b[0] == 0x04 and not active:
             self._active = True
             self.sessions += 1
             self._session_frames = 0
-            self._emit("key", {"id": "voice", "down": True})
-            self._log(f"语音：▼ 开始（第 {self.sessions} 次会话）")
-            if self.voice.mode == "tap":
-                self.voice.tap()
-            else:
-                self.voice.press()
+            spec, prof = self._current_spec()
+            self._cur_spec = spec
+            self._emit("key", {"id": "voice", "down": True,
+                               "profile": (prof or {}).get("id", ""),
+                               "profile_name": (prof or {}).get("name", ""), "spec": spec})
+            vk = self._voice_for(spec)
+            where = f" → {(prof or {}).get('name') or '默认'}：" if prof else "："
+            if not vk.ok:
+                self._log(f"语音：▼ 开始（第 {self.sessions} 次会话）"
+                          f"{where}✗ 没有语音目标，什么键都不发")
+                return
+            if spec.get("via") == "native":
+                self._log(f"语音：▼ 开始（第 {self.sessions} 次会话）"
+                          f"{where}工具自带识别，{'按一下' if vk.mode == 'tap' else '按住'} {vk.label}")
+                self._native_begin(spec, prof)
+                return
+            self._log(f"语音：▼ 开始（第 {self.sessions} 次会话）"
+                      f"{where}{'按一下' if vk.mode == 'tap' else '按住'} {vk.label}")
+            if not (vk.tap() if vk.mode == "tap" else vk.press()):
+                self._send_failed(prof)
         elif b[0] == 0x00 and active:
             self._active = False
             self._emit("key", {"id": "voice", "down": False})
-            self.voice.release()
             n = self._session_frames
             self._log(f"语音：▲ 结束（本段 {n} 帧音频 ≈ {n / 62.5:.1f}s）")
             if n < 20:
@@ -1403,12 +1594,198 @@ class VoiceRole(threading.Thread):
                 self._log("语音：⚠ 音频帧太少 —— 遥控器没在送音频（多半没真正进录音态）")
             elif self.sink is None:
                 self._log("语音：⚠ 音频出口还没就绪，这段没送出去（看护任务正在重试）")
+            if self._native:
+                # 自带识别：先把攒着的音频尾巴放完，再发结束键、再还原麦克风（见 _native_end）
+                self._native_end_task = asyncio.ensure_future(self._native_end(self._native))
+            else:
+                self._voice_for(self._cur_spec).release()
         elif b[0] not in (0x00,):
             # 既不是"开始说话"(0x04) 也不是"结束"(0x00)：把原始字节打出来。
             # 遥控器换过固件/重新配对之后，通知里的操作码**有可能不一样** ——
             # 以前这种情况会被静默丢掉，表现就是"按语音键日志一行都没有"，
             # 让排查变成瞎猜。这里留一行原始帧，一眼就能看出它到底发了什么。
             self._log(f"语音：未识别的状态帧 {b.hex()}（首字节 0x{b[0]:02x}）")
+
+    # ---------- 复用工具自带识别（via = native）----------
+    # 时间线（lead_ms 默认 900）：
+    #   t0  语音键按下      默认录音设备 → CABLE Output；发工具的语音快捷键（开始）
+    #   t0 … t0+lead        遥控器送来的音频先**攒着**（工具还在开麦克风 / 取票 / 握手）
+    #   t0+lead …          开始往声卡放；从这一刻起工具听到的就是遥控器
+    #   松开语音键          等攒着的尾巴放完（≤ lead + 1.5s）→ 再发一次快捷键（结束）
+    #                      → 再等 tail_ms（默认 800）让工具收尾 → 默认录音设备还原
+    def _cable_endpoint(self):
+        return cable_endpoint()
+
+    def _native_begin(self, spec, prof):
+        import audiodev
+        lead = int(spec.get("lead_ms", 900))
+        # 上一段还没收完尾就又按下了：没发结束键的立刻补发；"还原麦克风"的事交给这一段
+        prev = self._native
+        carry = None
+        delay_ms = 0
+        if prev is not None:
+            if self._native_end_task and not self._native_end_task.done():
+                self._native_end_task.cancel()
+                if prev.get("start_sent") and not prev.get("stop_sent"):
+                    self._native_stop_key(prev)
+            carry = prev.get("mic_saved")
+            # 工具刚收到"结束"时正在收尾（出最终文字），这会儿发的"开始"会被它当没看见。
+            # 所以离上一次结束键不够久时，把这次的开始键往后挪。
+            since = time.monotonic() - float(prev.get("stop_at") or 0.0)
+            delay_ms = int(max(0, NATIVE_RESTART_GAP_MS - since * 1000))
+            self._native = None
+        n = {"spec": spec, "lead": lead, "pid": routing.foreground()[2],
+             "mic_saved": carry, "start_sent": False, "stop_sent": False, "stop_at": 0.0}
+        self._native = n
+        # ① 默认录音设备 → 虚拟声卡。必须在发快捷键**之前**：工具一收到键就去开默认设备
+        cable = self._cable_endpoint()
+        if not cable:
+            self._log(i18n.L("语音：⚠ 没找到虚拟声卡的录音端点（CABLE Output）—— "
+                             "工具会录到真实麦克风。先装好 VB-CABLE。",
+                             "Voice: ⚠ the virtual cable's recording endpoint (CABLE Output) "
+                             "was not found — the tool will record the real microphone. "
+                             "Install VB-CABLE first."))
+        else:
+            cur = audiodev.default_endpoint()
+            if cur == cable or carry:
+                pass                # 本来就是虚拟声卡 / 上一段切过去的还没还原 —— 保持不动
+            else:
+                # 先记下来再切：进程要是中途被杀，下次启动靠这个文件还原
+                audiodev.remember_default(cur, self._endpoint_name(cur))
+                ok, err = audiodev.set_default(cable)
+                if ok:
+                    n["mic_saved"] = cur
+                    self._log(i18n.L(
+                        f"语音：系统默认麦克风临时切到「{self._endpoint_name(cable)}」"
+                        f"（松开后还原为「{self._endpoint_name(cur) or cur}」）",
+                        f"Voice: the system default microphone was switched to "
+                        f"“{self._endpoint_name(cable)}” for this utterance (restored to "
+                        f"“{self._endpoint_name(cur) or cur}” afterwards)"))
+                else:
+                    audiodev.forget_default()
+                    self._log(i18n.L(
+                        f"语音：⚠ 切不了系统默认麦克风（{err}）—— 工具会录到真实麦克风。"
+                        f"可以在系统设置里把默认麦克风手动设成 CABLE Output。",
+                        f"Voice: ⚠ could not switch the system default microphone ({err}) — "
+                        f"the tool will record the real microphone. You can set CABLE Output "
+                        f"as the default microphone by hand in System Settings."))
+        # ② 音频先攒一会儿再放（给工具开录音的时间；开始键要是往后挪了，这里跟着延长）
+        if self.sink:
+            self.sink.defer(lead + delay_ms)
+        # ③ 发工具自己的语音快捷键（开始）
+        if delay_ms and self._loop is not None:
+            self._loop.call_later(delay_ms / 1000.0, self._native_start_key, n, prof)
+        else:
+            self._native_start_key(n, prof)
+
+    def _native_start_key(self, n, prof):
+        if self._native is not n or not getattr(self, "_active", False):
+            return                  # 这一段已经结束了（按得太短）—— 不再开始
+        n["start_sent"] = True
+        if not self._native_key(n["spec"], "start"):
+            self._send_failed(prof)
+
+    def _native_key(self, spec, phase):
+        """native 会话里发一次开始 / 结束键。返回是否发成功了。"""
+        vk = self._voice_for(spec)
+        if phase == "start":
+            sent = vk.tap() if spec.get("mode") == "tap" else vk.press()
+        else:
+            how = spec.get("stop") or "tap"
+            if spec.get("mode") == "hold":
+                how = "release"
+            if how == "none":
+                return True
+            sent = vk.release() if how == "release" else vk.tap()
+        return sent
+
+    def _native_stop_key(self, n):
+        """发结束键。前台窗口已经不是那个工具了就**不发** ——
+        往别的窗口里按 Ctrl+Shift+D 什么事都可能发生，宁可让用户手动停。"""
+        n["stop_sent"] = True
+        n["stop_at"] = time.monotonic()
+        pid_now = routing.foreground()[2]
+        if n["pid"] and pid_now != n["pid"]:
+            self._log(i18n.L(
+                "语音：⚠ 说话途中前台窗口换了 —— 结束键没有发（请回到那个工具手动停止录音）",
+                "Voice: ⚠ the foreground window changed while speaking — the stop shortcut "
+                "was not sent (stop the recording by hand in that tool)"))
+            return
+        if not self._native_key(n["spec"], "stop"):
+            self._send_failed(None)
+
+    async def _native_end(self, n):
+        try:
+            if not n.get("start_sent"):
+                # 开始键还排在后面就被松开了：这段作废，什么都不发
+                n["stop_sent"] = True
+                n["stop_at"] = time.monotonic()
+            else:
+                # ① 等攒着的尾巴放完
+                deadline = time.monotonic() + n["lead"] / 1000.0 + 2.0
+                while self.sink is not None and self.sink.pending_ms() > 30 \
+                        and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                # ② 结束键
+                self._native_stop_key(n)
+            # ③ 给工具收尾的时间，然后还原默认麦克风
+            await asyncio.sleep(int(n["spec"].get("tail_ms", 800)) / 1000.0)
+        except asyncio.CancelledError:
+            return                  # 又按下了语音键：结束键 / 还原都已由新的 _native_begin 接手
+        self._mic_restore(n)
+
+    def _mic_restore(self, n, sync=False):
+        """把系统默认录音设备还原成说话之前的那个。"""
+        import audiodev
+        if not n:
+            return
+        saved = n.get("mic_saved")
+        n["mic_saved"] = None
+        if not saved:
+            return
+        if self._native is not None and self._native is not n and not sync:
+            self._native["mic_saved"] = saved      # 新的一段正在说话：等它结束再还原
+            return
+        ok, err = audiodev.set_default(saved)
+        name = self._endpoint_name(saved) or saved
+        if ok:
+            audiodev.forget_default()
+            self._log(i18n.L(f"语音：系统默认麦克风已还原为「{name}」",
+                             f"Voice: the system default microphone was restored to “{name}”"))
+        else:
+            n["mic_saved"] = saved
+            self._log(i18n.L(
+                f"语音：⚠ 默认麦克风没能还原成「{name}」（{err}）—— 请到系统设置里手动改回。"
+                f"下次启动会再试一次。",
+                f"Voice: ⚠ could not restore the default microphone to “{name}” ({err}) — "
+                f"set it back by hand in System Settings; it will be retried on next start."))
+
+    def _recover_default_mic(self):
+        """上次在"说话那几秒"里被杀 / 崩溃了：默认麦克风还停在虚拟声卡上 —— 还原它。"""
+        import audiodev
+        rec = audiodev.recall_default()
+        if not rec:
+            return
+        ok, err = audiodev.set_default(rec[0])
+        name = self._endpoint_name(rec[0]) or rec[1] or rec[0]
+        if ok:
+            audiodev.forget_default()
+            self._log(i18n.L(f"语音：上次退出时没来得及还原系统默认麦克风，已还原为「{name}」",
+                             f"Voice: the default microphone was left switched by the previous "
+                             f"run; restored it to “{name}”"))
+        else:
+            self._log(i18n.L(
+                f"语音：⚠ 上次退出时系统默认麦克风停在虚拟声卡上，这次没能还原成「{name}」"
+                f"（{err}）—— 请手动改回。",
+                f"Voice: ⚠ the previous run left the default microphone on the virtual cable "
+                f"and it could not be restored to “{name}” ({err}) — set it back by hand."))
+
+    @staticmethod
+    def _endpoint_name(endpoint_id):
+        if not endpoint_id:
+            return ""
+        import audiodev
+        return audiodev.endpoint_name(endpoint_id)
 
     def stop(self):
         self.stop_flag.set()

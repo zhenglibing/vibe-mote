@@ -500,6 +500,10 @@ class KeyTap(threading.Thread):
         self.vidpid = vidpid
         self.player = Player()
         self.mapping = {}
+        # 前台窗口路由（routing.Router）。接上之后按键映射按**当前前台工具**解析，
+        # self.mapping 退为"没接路由器 / 路由关闭时"的那套单一映射。
+        self.router = None
+        self._held_map = {}       # usage → 按下那一刻用的映射（松开时必须用同一份）
         self.blocked_usages = []
         self.stop_flag = threading.Event()
         self.ready = False
@@ -522,11 +526,44 @@ class KeyTap(threading.Thread):
             self.mapping = dict(mapping or {})
         self._push_block()
 
-    def _push_block(self):
-        """把「已被映射的键」的 usage 下发给钩子做清位。"""
+    def set_router(self, router):
+        """接入 / 换掉前台窗口路由（routing.Router）；传 None = 退回单一映射。"""
         with self._lock:
-            usages = sorted({KEY_TO_USAGE[k] for k in self.mapping
-                             if k in KEY_TO_USAGE})
+            self.router = router
+        self._push_block()
+
+    def _profile(self):
+        """当前前台工具对应的 profile（dict）；没接路由器时返回 None。"""
+        router = self.router
+        if router is None:
+            return None
+        try:
+            return router.current()
+        except Exception:
+            return None
+
+    def _mapping(self, kid, prof):
+        """这个按键在 prof 下的映射；prof 为 None（没接路由器）就用那套单一映射。"""
+        if prof is not None:
+            return (prof.get("keys") or {}).get(kid)
+        return self.mapping.get(kid)
+
+    def _push_block(self):
+        """把「已被映射的键」的 usage 下发给钩子做清位。
+
+        ★ 接了路由器后必须是**所有启用 profile 的并集**：清位发生在按键报文进系统的
+          那一刻，那时还没解析"前台是谁" —— 只要任何一个 profile 映射了这个键就得清位，
+          否则那个键会"原生动作 + 映射动作"双发（音量键就会顺带调系统音量）。
+        """
+        with self._lock:
+            mapped = set(self.mapping)
+            router = self.router
+        if router is not None:
+            try:
+                mapped |= router.mapped_keys()
+            except Exception:
+                pass
+        usages = sorted({KEY_TO_USAGE[k] for k in mapped if k in KEY_TO_USAGE})
         self.blocked_usages = usages
         if self._script:
             try:
@@ -824,9 +861,15 @@ class KeyTap(threading.Thread):
         kid = USAGE_TO_KEY.get(usage)
         if not kid:
             return
-        self._emit("key", {"id": kid, "down": True})
-        m = self.mapping.get(kid)
+        prof = self._profile()
+        m = self._mapping(kid, prof)
+        # 把"按的是哪个工具的那套"一起交给 app：日志里要写 [ZCode] 回车，而不是只写个回车
+        self._emit("key", {"id": kid, "down": True,
+                           "profile": (prof or {}).get("id", ""),
+                           "profile_name": (prof or {}).get("name", ""),
+                           "mapping": m})
         if m:
+            self._held_map[usage] = m   # 松开时要用同一份：中途切了前台也不能拿别的映射去抬
             try:
                 self.player.down(m)
             except Exception as e:
@@ -838,7 +881,7 @@ class KeyTap(threading.Thread):
         if not kid:
             return
         self._emit("key", {"id": kid, "down": False})
-        m = self.mapping.get(kid)
+        m = self._held_map.pop(usage, None)
         if m:
             try:
                 self.player.up(m)
@@ -848,6 +891,7 @@ class KeyTap(threading.Thread):
     def stop(self):
         self.stop_flag.set()
         self.player.release_all()
+        self._held_map.clear()
         try:
             if self._script:
                 self._script.unload()
